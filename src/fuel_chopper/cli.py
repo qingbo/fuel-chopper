@@ -35,7 +35,7 @@ from urllib.request import urlopen
 
 try:
     from pymobiledevice3.bonjour import DEFAULT_BONJOUR_TIMEOUT
-    from pymobiledevice3.exceptions import AccessDeniedError
+    from pymobiledevice3.exceptions import AccessDeniedError, PyMobileDevice3Exception
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
     from pymobiledevice3.remote.tunnel_service import (
@@ -47,10 +47,11 @@ try:
         resume_remoted_if_required,
         stop_remoted_if_required,
     )
+    from pymobiledevice3.services.diagnostics import DiagnosticsService
     from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
     from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
     from pymobiledevice3.services.simulate_location import DtSimulateLocation
-    from pymobiledevice3.usbmux import list_devices
+    from pymobiledevice3.usbmux import MuxDevice, list_devices
 except ImportError as error:
     print(
         "pymobiledevice3 is required. Install it with: "
@@ -178,7 +179,7 @@ def nearby_coordinate(latitude: float, longitude: float) -> tuple[float, float, 
     return math.degrees(target_latitude), math.degrees(target_longitude), distance
 
 
-async def require_usb_device() -> Any:
+async def require_usb_device() -> MuxDevice:
     usb_devices = [device for device in await list_devices() if device.connection_type == "USB"]
     if not usb_devices:
         raise RuntimeError("No physically connected iPhone found. Connect one by USB and try again.")
@@ -192,6 +193,42 @@ async def require_developer_mode(lockdown: Any) -> None:
         raise RuntimeError(
             "Developer Mode is disabled on the iPhone. Enable it in Settings > Privacy & Security."
         )
+
+
+async def read_wifi_interface(device: MuxDevice) -> dict[str, Any] | None:
+    lockdown = await create_using_usbmux(device.serial, connection_type=device.connection_type, autopair=False)
+    try:
+        async with DiagnosticsService(lockdown) as diagnostics:
+            return await diagnostics.get_wifi()
+    finally:
+        await lockdown.close()
+
+
+async def report_wifi_status(device: MuxDevice) -> None:
+    try:
+        interface = await asyncio.wait_for(read_wifi_interface(device), timeout=3)
+    except (PyMobileDevice3Exception, OSError, asyncio.TimeoutError):
+        return
+    if not isinstance(interface, dict):
+        return
+
+    ssid = interface.get("IO80211SSID")
+    bssid = interface.get("IO80211BSSID")
+    # iOS can report the network name while masking the access point address.
+    has_network_name = isinstance(ssid, (str, bytes)) and bool(ssid)
+    has_access_point = isinstance(bssid, bytes) and len(bssid) == 6 and any(bssid) and not (bssid[0] & 1)
+    if has_network_name or has_access_point:
+        message = "Warning: Your iPhone is connected to Wi-Fi. Turn off Wi-Fi in Settings > Wi-Fi."
+        output, color = sys.stderr, 31
+    elif ssid in ("", b"") and bssid in (None, b"", bytes(6)):
+        message = "Your iPhone is not connected to Wi-Fi."
+        output, color = sys.stdout, 32
+    else:
+        return
+
+    if output.isatty() and not os.environ.get("NO_COLOR"):
+        message = f"\033[{color}m{message}\033[0m"
+    print(message, file=output)
 
 
 def ios_major_version(lockdown: Any) -> int:
@@ -333,15 +370,16 @@ def main() -> int:
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
-    print(f"Using USB device {device.serial}.")
+    print(f"Using USB device {device.serial}.", flush=True)
 
-    if not arguments.yes and not confirm():
-        print("Location was not changed.")
-        return 0
-
-    latitude, longitude, distance = nearby_coordinate(price.latitude, price.longitude)
-    print(f"Using a random point {distance} m from the station: {latitude:.6f}, {longitude:.6f}")
     try:
+        asyncio.run(report_wifi_status(device))
+        if not arguments.yes and not confirm():
+            print("Location was not changed.")
+            return 0
+
+        latitude, longitude, distance = nearby_coordinate(price.latitude, price.longitude)
+        print(f"Using a random point {distance} m from the station: {latitude:.6f}, {longitude:.6f}")
         set_or_clear_location((latitude, longitude), device)
     except KeyboardInterrupt:
         print("\nInterrupted.")
